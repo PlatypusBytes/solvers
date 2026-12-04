@@ -357,3 +357,83 @@ def test_newmark_static(setup_module, preconditioner, newmark):
     # check solution
     np.testing.assert_array_almost_equal(np.round(res.u[0], 2), np.round(np.array([0, 0]), 2))
     np.testing.assert_array_almost_equal(np.round(res.u[-1], 2), np.round(np.array([1, 3]), 2))
+
+
+@pytest.mark.skipif(not has_cupy(), reason="CuPy not installed")
+@pytest.mark.parametrize("newmark", [NewmarkExplicitGPU, NewmarkImplicitForceGPU])
+def test_newmark_initial_guess_arguments(setup_module, newmark):
+    """
+    Test that the initial guess on GPU receives the state at the start of each time step and the external force at
+    the start and at the end of the step as CuPy arrays, and that a guess of None gives the solution without initial
+    guess.
+
+    Args:
+        setup_module: Fixture setting up matrices
+        newmark: Newmark solver class
+    """
+    import cupy as cp
+
+    M, K, C, _, n_steps, time, number_eq = setup_module
+    F = sparse.csc_matrix(np.outer([0, 10], 1 + np.arange(n_steps + 1) / n_steps))
+
+    reference = newmark(Force(), State(), linear_solver=CGSolverGPU())
+    reference.initialise(number_eq, time)
+    reference.calculate(M, C, K, F, 0, n_steps)
+
+    calls = []
+
+    def initial_guess(t, u, v, a, F_previous, F_next):
+        assert all(isinstance(x, cp.ndarray) for x in (u, v, a, F_previous, F_next))
+        calls.append((t, u.get(), v.get(), a.get(), F_previous.get(), F_next.get()))
+        return None
+
+    res = newmark(Force(), State(), linear_solver=CGSolverGPU(), initial_guess=initial_guess)
+    res.initialise(number_eq, time)
+    res.calculate(M, C, K, F, 0, n_steps)
+
+    np.testing.assert_allclose(res.u, reference.u, rtol=1e-12, atol=1e-12)
+    assert [call[0] for call in calls] == list(range(1, n_steps + 1))
+    force = F.toarray()
+    for t, u, v, a, F_previous, F_next in calls:
+        np.testing.assert_allclose(u, reference.u[t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(v, reference.v[t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(a, reference.a[t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(F_previous, force[:, t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(F_next, force[:, t], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not has_cupy(), reason="CuPy not installed")
+@pytest.mark.parametrize("newmark", [NewmarkExplicitGPU, NewmarkImplicitForceGPU])
+def test_newmark_initial_guess_exact(setup_module, newmark):
+    """
+    Test that the displacement increment of each time step as initial guess needs a single CG iteration on GPU, and
+    gives the same solution. The implicit solver may solve again for the correction of the force, from zero; with a
+    force that does not depend on the displacement, that correction is zero and needs no iteration.
+
+    Args:
+        setup_module: Fixture setting up matrices
+        newmark: Newmark solver class
+    """
+    import cupy as cp
+
+    M, K, C, _, n_steps, time, number_eq = setup_module
+    F = sparse.csc_matrix(np.outer([0, 10], 1 + np.arange(n_steps + 1) / n_steps))
+
+    reference = newmark(Force(), State(), linear_solver=CGSolverGPU())
+    reference.initialise(number_eq, time)
+    reference.calculate(M, C, K, F, 0, n_steps)
+    du = cp.asarray(np.diff(reference.u, axis=0))
+
+    solver = CGSolverGPU()
+    res = newmark(Force(), State(), linear_solver=solver,
+                             initial_guess=lambda t, u, v, a, F_previous, F_next: du[t - 1])
+    res.initialise(number_eq, time)
+    res.calculate(M, C, K, F, 0, n_steps)
+
+    # the first solve is the initial acceleration, without initial guess; the CG of CuPy checks convergence only
+    # after its first iteration, so an exact initial guess still takes one per time step, where a zero guess takes
+    # two here
+    assert sum(reference.linear_solver.iterations[1:]) == 2 * n_steps
+    assert sum(solver.iterations[1:]) == n_steps
+    assert max(solver.iterations[1:]) == 1
+    np.testing.assert_allclose(res.u, reference.u, rtol=1e-10, atol=1e-12)

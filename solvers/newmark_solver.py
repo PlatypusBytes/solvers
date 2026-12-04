@@ -14,7 +14,8 @@ except ImportError:
     cpsp = None
     cpspla = None
 
-from solvers.linear_equations_solvers import LinearSolversABC, SparseDirectSolverLU, CGSolverGPU
+from solvers.linear_equations_solvers import (LinearSolversABC, SparseDirectSolverLU, SparseDirectSolver,
+                                              DenseDirectSolver, CGSolverGPU)
 from solvers.preconditioners import PreconditionerABC, JacobiPreconditionerGPU
 from solvers.base_solver import BaseSolverABC, Force, State, Matrix, calculate_initial_acceleration, TimeIntegrationType
 
@@ -31,7 +32,8 @@ class NewmarkImplicitForce(BaseSolverABC):
                  linear_solver: Optional[LinearSolversABC] = None,
                  preconditioner: Optional[PreconditionerABC] = None,
                  max_iter: int = 15,
-                 tolerance: float = 1e-5
+                 tolerance: float = 1e-5,
+                 initial_guess: Optional[callable] = None
                  ):
         """
         Constructor of the Implicit Newmark Solver.
@@ -45,6 +47,12 @@ class NewmarkImplicitForce(BaseSolverABC):
             preconditioner (Optional[PreconditionerABC]): Preconditioner to be used (default: None)
             max_iter (int): Maximum number of iterations for the Newton-Raphson scheme (default: 15)
             tolerance (float): Tolerance for convergence in the Newton-Raphson scheme (default: 1e-5)
+            initial_guess (Optional[callable]): Callback that returns the initial guess of the displacement increment
+                of each time step, for an iterative linear solver (default: None).
+                It is called as ``initial_guess(t, u, v, a, F_previous, F)``.
+
+        Raises:
+            ValueError: If an initial guess is given with a direct linear solver
         """
         self.beta = beta
         self.gamma = gamma
@@ -54,6 +62,13 @@ class NewmarkImplicitForce(BaseSolverABC):
         self.state = state if state is not None else State()
         self.max_iter = max_iter
         self.tolerance = tolerance
+
+        # a direct solver ignores the initial guess, which would then be computed for nothing
+        if initial_guess is not None and isinstance(self.linear_solver,
+                                                    (SparseDirectSolverLU, SparseDirectSolver, DenseDirectSolver)):
+            raise ValueError("An initial guess requires an iterative linear solver, "
+                             f"got {type(self.linear_solver).__name__}.")
+        self.initial_guess = initial_guess
 
     @property
     def type(self) -> TimeIntegrationType:
@@ -179,8 +194,13 @@ class NewmarkImplicitForce(BaseSolverABC):
                 # external force
                 force_ext = d_force + m_part + c_part
 
+                # initial guess of the linear solver in the first iteration, if provided
+                x0 = None
+                if i == 0 and self.initial_guess is not None:
+                    x0 = self.initial_guess(t, u, v, a, F_previous, F_previous_i)
+
                 # solve
-                du = self.linear_solver.solve(K_till, force_ext - force_previous, M=pre_c)
+                du = self.linear_solver.solve(K_till, force_ext - force_previous, M=pre_c, x0=x0)
 
                 # set du for first iteration
                 if i == 0:
@@ -239,7 +259,8 @@ class NewmarkExplicit(BaseSolverABC):
                  beta: float = 0.25,
                  gamma: float = 0.5,
                  linear_solver: Optional[LinearSolversABC] = None,
-                 preconditioner: Optional[PreconditionerABC] = None):
+                 preconditioner: Optional[PreconditionerABC] = None,
+                 initial_guess: Optional[callable] = None):
         """
         Constructor of the Explicit Newmark Solver.
 
@@ -250,6 +271,12 @@ class NewmarkExplicit(BaseSolverABC):
             gamma (float): Newmark numerical stability parameter (default: 0.5)
             linear_solver (Optional[LinearSolversABC]): Linear solver to be used (default: None)
             preconditioner (Optional[PreconditionerABC]): Preconditioner to be used (default: None)
+            initial_guess (Optional[callable]): Callback that returns the initial guess of the displacement increment
+                of each time step, for an iterative linear solver (default: None).
+                It is called as ``initial_guess(t, u, v, a, F_previous, F)``.
+
+        Raises:
+            ValueError: If an initial guess is given with a direct linear solver
         """
         self.beta = beta
         self.gamma = gamma
@@ -257,6 +284,13 @@ class NewmarkExplicit(BaseSolverABC):
         self.preconditioner = preconditioner
         self.force = force if force is not None else Force()
         self.state = state if state is not None else State()
+
+        # a direct solver ignores the initial guess, which would then be computed for nothing
+        if initial_guess is not None and isinstance(self.linear_solver,
+                                                    (SparseDirectSolverLU, SparseDirectSolver, DenseDirectSolver)):
+            raise ValueError("An initial guess requires an iterative linear solver, "
+                             f"got {type(self.linear_solver).__name__}.")
+        self.initial_guess = initial_guess
 
     @property
     def type(self) -> TimeIntegrationType:
@@ -361,14 +395,22 @@ class NewmarkExplicit(BaseSolverABC):
             c_part = v * (gamma / beta) + a * (t_step * (gamma / (2 * beta) - 1))
             c_part = C.dot(c_part)
 
+            # external force at the start of the time step, for the initial guess
+            F_start = np.copy(F_previous)
+
             # update external force
             d_force, F_previous = self.force.update_force(u, F_previous, t)
 
             # external force
             force_ext = d_force + m_part + c_part
 
+            # initial guess of the linear solver, if provided
+            x0 = None
+            if self.initial_guess is not None:
+                x0 = self.initial_guess(t, u, v, a, F_start, F_previous)
+
             # solve
-            du = self.linear_solver.solve(K_till, force_ext, M=pre_c)
+            du = self.linear_solver.solve(K_till, force_ext, M=pre_c, x0=x0)
 
             # velocity calculated through Newmark relation
             dv = (
@@ -417,7 +459,8 @@ class NewmarkImplicitForceGPU(BaseSolverABC):  # pragma: no cover
                  linear_solver: Optional[LinearSolversABC] = None,
                  preconditioner: Optional[PreconditionerABC] = None,
                  max_iter: int = 15,
-                 tolerance: float = 1e-5
+                 tolerance: float = 1e-5,
+                 initial_guess: Optional[callable] = None
                  ):
         """
         Constructor of the GPU-accelerated Implicit Newmark Solver.
@@ -433,6 +476,9 @@ class NewmarkImplicitForceGPU(BaseSolverABC):  # pragma: no cover
                 CPU initial-acceleration solve (default: None); ignored on GPU
             max_iter (int): Maximum number of iterations for the Newton-Raphson scheme (default: 15)
             tolerance (float): Tolerance for convergence in the Newton-Raphson scheme (default: 1e-5)
+            initial_guess (Optional[callable]): Callback that returns the initial guess of the displacement increment
+                of each time step (default: None).
+                It is called as ``initial_guess(t, u, v, a, F_previous, F)``.
         """
         if cp is None:
             raise ImportError(
@@ -454,6 +500,7 @@ class NewmarkImplicitForceGPU(BaseSolverABC):  # pragma: no cover
         self.state = state if state is not None else State()
         self.max_iter = max_iter
         self.tolerance = tolerance
+        self.initial_guess = initial_guess
 
     @property
     def type(self) -> TimeIntegrationType:
@@ -586,8 +633,14 @@ class NewmarkImplicitForceGPU(BaseSolverABC):  # pragma: no cover
                 # external force
                 force_ext = d_force + m_part + c_part
 
+                # initial guess of the linear solver on GPU in the first iteration, if provided
+                x0 = None
+                if i == 0 and self.initial_guess is not None:
+                    x0 = self.initial_guess(t, u, v, a, cp.asarray(F_previous_cpu, dtype=cp.float64),
+                                            cp.asarray(F_previous_i_cpu, dtype=cp.float64))
+
                 # solve on GPU
-                du = self.linear_solver.solve(K_till, force_ext - force_previous, M=pre_c)
+                du = self.linear_solver.solve(K_till, force_ext - force_previous, M=pre_c, x0=x0)
 
                 # set du for first iteration
                 if i == 0:
@@ -654,7 +707,8 @@ class NewmarkExplicitGPU(BaseSolverABC):  # pragma: no cover
                  beta: float = 0.25,
                  gamma: float = 0.5,
                  linear_solver: Optional[LinearSolversABC] = None,
-                 preconditioner: Optional[PreconditionerABC] = None):
+                 preconditioner: Optional[PreconditionerABC] = None,
+                 initial_guess: Optional[callable] = None):
         """
         Constructor of the GPU-accelerated Explicit Newmark Solver.
 
@@ -667,6 +721,9 @@ class NewmarkExplicitGPU(BaseSolverABC):  # pragma: no cover
                 the initial acceleration computation on the CPU (default: None)
             preconditioner (Optional[PreconditionerABC]): Preconditioner for the
                 CPU initial-acceleration solve (default: None); ignored on GPU
+            initial_guess (Optional[callable]): Callback that returns the initial guess of the displacement increment
+                of each time step (default: None)
+                It is called as ``initial_guess(t, u, v, a, F_previous, F)``.
         """
         self.beta = beta
         self.gamma = gamma
@@ -678,6 +735,7 @@ class NewmarkExplicitGPU(BaseSolverABC):  # pragma: no cover
         self.preconditioner = preconditioner
         self.force = force if force is not None else Force()
         self.state = state if state is not None else State()
+        self.initial_guess = initial_guess
 
     @property
     def type(self) -> TimeIntegrationType:
@@ -789,6 +847,9 @@ class NewmarkExplicitGPU(BaseSolverABC):  # pragma: no cover
             # updated damping contribution
             c_part = C_gpu.dot(v * (gamma / beta) + a * (t_step * (gamma / (2 * beta) - 1)))
 
+            # external force at the start of the time step, for the initial guess
+            F_start_cpu = np.copy(F_previous_cpu)
+
             # update external force (CPU) and convert increment to GPU
             d_force_cpu, F_previous_cpu = self.force.update_force(u_current, F_previous_cpu, t)
             d_force = cp.asarray(d_force_cpu, dtype=cp.float64)
@@ -796,8 +857,14 @@ class NewmarkExplicitGPU(BaseSolverABC):  # pragma: no cover
             # external force
             force_ext = d_force + m_part + c_part
 
+            # initial guess of the linear solver on GPU, if provided
+            x0 = None
+            if self.initial_guess is not None:
+                x0 = self.initial_guess(t, u, v, a, cp.asarray(F_start_cpu, dtype=cp.float64),
+                                        cp.asarray(F_previous_cpu, dtype=cp.float64))
+
             # solve on GPU
-            du = self.linear_solver.solve(K_till, force_ext, M=pre_c)
+            du = self.linear_solver.solve(K_till, force_ext, M=pre_c, x0=x0)
 
             # velocity calculated through Newmark relation
             dv = (
