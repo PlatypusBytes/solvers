@@ -1,8 +1,12 @@
+import re
+
 import pytest
 import numpy as np
 from scipy import sparse
 
 from solvers.base_solver import Force, State
+from solvers.linear_equations_solvers import (SparseDirectSolver, SparseDirectSolverLU, DenseDirectSolver, CGSolver,
+                                              GMRESSolver, BICSTABSolver)
 from solvers.newmark_solver import NewmarkExplicit, NewmarkImplicitForce
 from tests.utils import (
     set_matrices_as_sparse,
@@ -356,3 +360,137 @@ def test_newmark_static(setup_module, linear_solver, preconditioner, newmark):
     # check solution
     np.testing.assert_array_almost_equal(np.round(res.u[0], 2), np.round(np.array([0, 0]), 2))
     np.testing.assert_array_almost_equal(np.round(res.u[-1], 2), np.round(np.array([1, 3]), 2))
+
+
+ITERATIVE_LINEAR_SOLVERS = (CGSolver, GMRESSolver, BICSTABSolver)
+
+
+def varying_force(n_steps: int) -> sparse.csc_matrix:
+    """
+    External force of the Bathe example, increasing at every time step, so that the force at the start and at the
+    end of a time step differ.
+
+    Args:
+        n_steps (int): Number of time steps
+
+    Returns:
+        sparse.csc_matrix: External force matrix
+    """
+    return sparse.csc_matrix(np.outer([0, 10], 1 + np.arange(n_steps + 1) / n_steps))
+
+
+@pytest.mark.parametrize("linear_solver", ITERATIVE_LINEAR_SOLVERS)
+@pytest.mark.parametrize("newmark", [NewmarkExplicit, NewmarkImplicitForce])
+def test_newmark_initial_guess_arguments(setup_module, linear_solver, newmark):
+    """
+    Test that the initial guess receives the state at the start of each time step and the external force at the start
+    and at the end of the step, and that a guess of None gives the solution without initial guess.
+
+    Args:
+        setup_module: Fixture setting up matrices
+        linear_solver: Iterative linear solver class
+        newmark: Newmark solver class
+    """
+    M, K, C, _, n_steps, time, number_eq = setup_module
+    F = varying_force(n_steps)
+
+    reference = newmark(Force(), State(), linear_solver=linear_solver())
+    reference.initialise(number_eq, time)
+    reference.calculate(M, C, K, F, 0, n_steps)
+
+    calls = []
+
+    def initial_guess(t, u, v, a, F_previous, F_next):
+        calls.append((t, np.copy(u), np.copy(v), np.copy(a), np.copy(F_previous), np.copy(F_next)))
+        return None
+
+    res = newmark(Force(), State(), linear_solver=linear_solver(), initial_guess=initial_guess)
+    res.initialise(number_eq, time)
+    res.calculate(M, C, K, F, 0, n_steps)
+
+    np.testing.assert_allclose(res.u, reference.u, rtol=1e-12, atol=1e-12)
+    assert [call[0] for call in calls] == list(range(1, n_steps + 1))
+    force = F.toarray()
+    for t, u, v, a, F_previous, F_next in calls:
+        np.testing.assert_allclose(u, reference.u[t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(v, reference.v[t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(a, reference.a[t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(F_previous, force[:, t - 1], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(F_next, force[:, t], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("linear_solver", ITERATIVE_LINEAR_SOLVERS)
+@pytest.mark.parametrize("newmark", [NewmarkExplicit, NewmarkImplicitForce])
+def test_newmark_initial_guess_exact(setup_module, linear_solver, newmark):
+    """
+    Test that the displacement increment of each time step as initial guess needs no iteration of the linear solver,
+    and gives the same solution. The implicit solver may solve again for the correction of the force, from zero; with
+    a force that does not depend on the displacement, that correction is zero and needs no iteration either.
+
+    Args:
+        setup_module: Fixture setting up matrices
+        linear_solver: Iterative linear solver class
+        newmark: Newmark solver class
+    """
+    M, K, C, _, n_steps, time, number_eq = setup_module
+    F = varying_force(n_steps)
+
+    reference = newmark(Force(), State(), linear_solver=SparseDirectSolverLU())
+    reference.initialise(number_eq, time)
+    reference.calculate(M, C, K, F, 0, n_steps)
+    du = np.diff(reference.u, axis=0)
+
+    solver = linear_solver()
+    res = newmark(Force(), State(), linear_solver=solver,
+                          initial_guess=lambda t, u, v, a, F_previous, F_next: du[t - 1])
+    res.initialise(number_eq, time)
+    res.calculate(M, C, K, F, 0, n_steps)
+
+    # the first solve is the initial acceleration, without initial guess
+    assert len(solver.iterations[1:]) >= n_steps
+    assert all(count == 0 for count in solver.iterations[1:])
+    np.testing.assert_allclose(res.u, reference.u, rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("linear_solver", ITERATIVE_LINEAR_SOLVERS)
+@pytest.mark.parametrize("newmark", [NewmarkExplicit, NewmarkImplicitForce])
+def test_newmark_initial_guess_poor(setup_module, linear_solver, newmark):
+    """
+    Test that a poor initial guess still gives the solution without initial guess, to the solver tolerance.
+
+    Args:
+        setup_module: Fixture setting up matrices
+        linear_solver: Iterative linear solver class
+        newmark: Newmark solver class
+    """
+    M, K, C, _, n_steps, time, number_eq = setup_module
+    F = varying_force(n_steps)
+
+    reference = newmark(Force(), State(), linear_solver=linear_solver())
+    reference.initialise(number_eq, time)
+    reference.calculate(M, C, K, F, 0, n_steps)
+
+    res = newmark(Force(), State(), linear_solver=linear_solver(),
+                          initial_guess=lambda t, u, v, a, F_previous, F_next: np.full(number_eq, 1e3))
+    res.initialise(number_eq, time)
+    res.calculate(M, C, K, F, 0, n_steps)
+
+    np.testing.assert_allclose(res.u, reference.u, rtol=1e-8, atol=1e-10)
+
+
+@pytest.mark.parametrize("linear_solver", (None, SparseDirectSolverLU, SparseDirectSolver, DenseDirectSolver))
+@pytest.mark.parametrize("newmark", [NewmarkExplicit, NewmarkImplicitForce])
+def test_newmark_initial_guess_direct_solver(linear_solver, newmark):
+    """
+    Test that an initial guess with a direct linear solver, the default one included, raises an error.
+
+    Args:
+        linear_solver: Direct linear solver class, None for the default one
+        newmark: Newmark solver class
+    """
+    solver = linear_solver() if linear_solver is not None else None
+    name = linear_solver.__name__ if linear_solver is not None else "SparseDirectSolverLU"
+    with pytest.raises(ValueError,
+                       match=re.escape(f"An initial guess requires an iterative linear solver, got {name}.")):
+        newmark(Force(), State(), linear_solver=solver,
+                        initial_guess=lambda t, u, v, a, F_previous, F_next: None)
